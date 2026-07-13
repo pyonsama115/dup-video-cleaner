@@ -45,6 +45,19 @@ CACHE_DIR = _cache_dir()
 CACHE_FILE = CACHE_DIR / "cache.json"
 
 
+def enable_windows_dpi_awareness():
+    """高DPI環境でウィンドウがぼやける（ビットマップ拡大される）のを防ぐ。"""
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
 def open_in_player(path: str):
     """OS 既定のプレーヤーでファイルを開く。"""
     try:
@@ -150,6 +163,22 @@ def full_hash(path: str, cancel: threading.Event) -> str:
     return h.hexdigest()
 
 
+def probe_duration(path: str):
+    """再生時間だけを取得する（フレームのデコードなし・高速）。失敗時は None。"""
+    import cv2
+    cap = cv2.VideoCapture(path)
+    try:
+        if not cap.isOpened():
+            return None
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        if fps <= 0 or frame_count <= 0:
+            return None
+        return frame_count / fps
+    finally:
+        cap.release()
+
+
 def compute_signature(path: str):
     """再生時間と、等間隔サンプルフレームの dHash 列を返す。失敗時は (None, None)。"""
     import cv2
@@ -215,9 +244,11 @@ class UnionFind:
 class Scanner:
     """バックグラウンドスレッドで動作。進捗は progress_cb(phase, done, total) で通知。"""
 
-    def __init__(self, root_dir: str, progress_cb, cancel: threading.Event):
+    def __init__(self, root_dir: str, progress_cb, cancel: threading.Event,
+                 result_cb=None):
         self.root_dir = root_dir
         self.progress_cb = progress_cb
+        self.result_cb = result_cb or (lambda kind, groups: None)
         self.cancel = cancel
         self.cache = HashCache()
         self.workers = max(2, (os.cpu_count() or 4))
@@ -227,10 +258,15 @@ class Scanner:
             raise CancelledError()
 
     def run(self):
+        """完全一致グループが確定した時点で result_cb("exact", ...) を即時通知し、
+        その後に類似チェックを行って result_cb("similar", ...) を通知する。"""
         try:
             videos = self._collect_files()
             exact_groups, remaining = self._find_exact(videos)
+            self.result_cb("exact", exact_groups)
+            self.cache.save()  # ここまでの計算結果を確定保存
             similar_groups = self._find_similar(remaining)
+            self.result_cb("similar", similar_groups)
             return exact_groups + similar_groups
         finally:
             self.cache.save()
@@ -326,9 +362,24 @@ class Scanner:
 
     # --- フェーズ3: 類似（画質違い）
     def _find_similar(self, videos):
-        self._parallel(videos, self._calc_signature, "類似チェック（フレーム解析）")
+        # まず軽い「再生時間の取得」だけを全件に行い、再生時間が近い相手が
+        # 存在する動画だけを重いフレーム解析の対象にする（大量件数対策）。
+        self._parallel(videos, self._calc_duration, "類似チェック（再生時間取得）")
 
-        valid = [v for v in videos if v.duration > 0 and v.signature]
+        with_dur = [v for v in videos if v.duration > 0]
+        with_dur.sort(key=lambda v: v.duration)
+        candidates = set()
+        for i in range(len(with_dur) - 1):
+            a, b = with_dur[i], with_dur[i + 1]
+            tol = max(DURATION_TOL_SEC, a.duration * DURATION_TOL_RATIO)
+            if b.duration - a.duration <= tol:
+                candidates.add(id(a))
+                candidates.add(id(b))
+        targets = [v for v in with_dur if id(v) in candidates]
+
+        self._parallel(targets, self._calc_signature, "類似チェック（フレーム解析）")
+
+        valid = [v for v in targets if v.duration > 0 and v.signature]
         valid.sort(key=lambda v: v.duration)
 
         uf = UnionFind(len(valid))
@@ -367,24 +418,33 @@ class Scanner:
                                    similarity=similarity))
         return groups
 
+    def _calc_duration(self, v: VideoInfo):
+        cached = self.cache.get(v)
+        if "duration" in cached:
+            v.duration = cached["duration"]
+            return
+        try:
+            duration = probe_duration(v.path)
+        except Exception:
+            duration = None
+        v.duration = duration if duration is not None else -1.0
+        self.cache.update(v, duration=v.duration)
+
     def _calc_signature(self, v: VideoInfo):
         cached = self.cache.get(v)
-        if "duration" in cached and "sig" in cached:
-            v.duration = cached["duration"]
+        if "sig" in cached:
             v.signature = cached["sig"]
             return
         try:
             duration, sig = compute_signature(v.path)
         except Exception:
             duration, sig = None, None
-        if duration is None:
-            v.duration = -1.0
+        if sig is None:
             v.signature = []
-            self.cache.update(v, duration=-1.0, sig=[])
+            self.cache.update(v, sig=[])
         else:
-            v.duration = duration
             v.signature = sig
-            self.cache.update(v, duration=duration, sig=sig)
+            self.cache.update(v, sig=sig)
 
     # --- 並列実行ヘルパ
     def _parallel(self, items, fn, phase):
@@ -402,9 +462,12 @@ class Scanner:
                     done += 1
                     if done % 5 == 0 or done == total:
                         self.progress_cb(phase, done, total)
+                    if done % 500 == 0:
+                        self.cache.save()  # 途中キャンセルしても進捗を無駄にしない
             except CancelledError:
                 for f in futures:
                     f.cancel()
+                self.cache.save()
                 raise
 
 
@@ -533,9 +596,12 @@ class App(tk.Tk):
     def _scan_worker(self, folder):
         def cb(phase, done, total):
             self.msg_queue.put(("progress", phase, done, total))
+
+        def result_cb(kind, groups):
+            self.msg_queue.put(("groups", kind, groups))
         try:
-            groups = Scanner(folder, cb, self.cancel_event).run()
-            self.msg_queue.put(("done", groups))
+            Scanner(folder, cb, self.cancel_event, result_cb).run()
+            self.msg_queue.put(("done",))
         except CancelledError:
             self.msg_queue.put(("cancelled",))
         except Exception as e:
@@ -553,11 +619,16 @@ class App(tk.Tk):
                         self.status.set(f"{phase}: {done}/{total}")
                     else:
                         self.status.set(f"{phase}: {done} 件")
+                elif kind == "groups":
+                    self._append_groups(msg[1], msg[2])
                 elif kind == "done":
-                    self._on_scan_done(msg[1])
+                    self._on_scan_done()
                 elif kind == "cancelled":
                     self._reset_buttons()
-                    self.status.set("キャンセルしました")
+                    n = len(self.groups)
+                    self.status.set(
+                        f"キャンセルしました（検出済みの {n} グループは削除実行できます）"
+                        if n else "キャンセルしました")
                 elif kind == "error":
                     self._reset_buttons()
                     self.status.set("エラーが発生しました")
@@ -570,15 +641,11 @@ class App(tk.Tk):
         self.scan_btn.config(state="normal")
         self.cancel_btn.config(state="disabled")
 
-    # --- 結果表示
-    def _on_scan_done(self, groups):
-        self._reset_buttons()
-        self.groups = groups
-        if not groups:
-            self.status.set("スキャン完了: 重複は見つかりませんでした")
-            self.progressbar.config(value=0)
-            return
-        for idx, g in enumerate(groups, 1):
+    # --- 結果表示（スキャン途中でも確定したグループから順次追加される）
+    def _append_groups(self, kind, groups):
+        for g in groups:
+            self.groups.append(g)
+            idx = len(self.groups)
             label = "完全一致" if g.kind == "exact" else f"類似（画質違い） 類似度{g.similarity:.0f}%"
             parent = self.tree.insert(
                 "", "end", text=f"グループ{idx}【{label}】 {len(g.delete) + 1}ファイル",
@@ -592,12 +659,24 @@ class App(tk.Tk):
                     parent, "end", text=f"{self.CHECK_ON}  {v.path}",
                     values=(format_size(v.size), "削除予定"))
                 self.item_info[did] = {"video": v, "checked": True, "group": g}
-        n_exact = sum(1 for g in groups if g.kind == "exact")
-        n_sim = len(groups) - n_exact
+        if self.groups:
+            self.delete_btn.config(state="normal")
+        self._update_summary()
+        if kind == "exact" and groups:
+            self.status.set(
+                f"完全一致 {len(groups)} グループを検出 — この時点で削除実行できます。"
+                "類似チェックを継続中...")
+
+    def _on_scan_done(self):
+        self._reset_buttons()
+        if not self.groups:
+            self.status.set("スキャン完了: 重複は見つかりませんでした")
+            self.progressbar.config(value=0)
+            return
+        n_exact = sum(1 for g in self.groups if g.kind == "exact")
+        n_sim = len(self.groups) - n_exact
         self.status.set(
             f"スキャン完了: 完全一致 {n_exact} グループ / 類似 {n_sim} グループ")
-        self.delete_btn.config(state="normal")
-        self._update_summary()
 
     def _update_summary(self):
         files = [i for i in self.item_info.values() if i["checked"]]
@@ -682,6 +761,7 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--cli":
         run_cli(sys.argv[2])
         return
+    enable_windows_dpi_awareness()
     app = App()
     app.mainloop()
 
