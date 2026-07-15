@@ -32,6 +32,10 @@ FRAME_SAMPLES = 10               # 類似判定でサンプリングするフレ
 HAMMING_THRESHOLD = 10           # 64bit dHash 1枚あたりの平均ハミング距離の閾値
 DURATION_TOL_SEC = 2.0           # 再生時間の許容差（秒）
 DURATION_TOL_RATIO = 0.02        # 再生時間の許容差（比率）
+SIG_VERSION = 2                  # signature の計算方式バージョン（変更時にキャッシュを無効化）
+
+# これらだけが残ったフォルダは「空」とみなす（OS が自動生成する残骸）
+JUNK_FILES = {"thumbs.db", ".ds_store", "desktop.ini"}
 
 def _cache_dir() -> Path:
     if sys.platform == "win32":
@@ -56,6 +60,44 @@ def enable_windows_dpi_awareness():
                 ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
+
+
+def _is_junk(name: str) -> bool:
+    return name.lower() in JUNK_FILES or name.startswith("._")
+
+
+def remove_empty_dirs(dirs, root: str):
+    """削除ファイルの親フォルダ群から出発し、空になったフォルダを削除する。
+
+    残骸ファイル（JUNK_FILES / AppleDouble）のみのフォルダも「空」として
+    残骸ごと削除する。空になった親フォルダへも遡るが、root 自体は削除しない。
+    削除したフォルダのパスのリストを返す。
+    """
+    root_norm = os.path.normcase(os.path.normpath(root))
+    removed = []
+    for d in dirs:
+        cur = os.path.normpath(d)
+        while True:
+            cur_norm = os.path.normcase(cur)
+            if cur_norm == root_norm:
+                break
+            try:
+                if os.path.commonpath([cur_norm, root_norm]) != root_norm:
+                    break  # root 配下でないフォルダには触らない
+            except ValueError:
+                break  # ドライブが異なる等
+            try:
+                entries = list(os.scandir(cur))
+                if any(e.is_dir() or not _is_junk(e.name) for e in entries):
+                    break  # 中身が残っている
+                for e in entries:
+                    os.remove(e.path)
+                os.rmdir(cur)
+            except OSError:
+                break  # 消せない場合は静かに中断
+            removed.append(cur)
+            cur = os.path.dirname(cur)
+    return removed
 
 
 def open_in_player(path: str):
@@ -182,6 +224,7 @@ def probe_duration(path: str):
 def compute_signature(path: str):
     """再生時間と、等間隔サンプルフレームの dHash 列を返す。失敗時は (None, None)。"""
     import cv2
+    import numpy as np
     cap = cv2.VideoCapture(path)
     try:
         if not cap.isOpened():
@@ -199,20 +242,22 @@ def compute_signature(path: str):
             if not ok or frame is None:
                 hashes.append(0)
                 continue
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
-            bits = 0
-            for r in range(8):
-                for c in range(8):
-                    bits = (bits << 1) | (1 if small[r, c] > small[r, c + 1] else 0)
-            hashes.append(bits)
+            # 先に縮小してから色変換する方が画素数が少なく速い
+            small = cv2.resize(frame, (9, 8), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            diff = gray[:, :-1] > gray[:, 1:]
+            hashes.append(int.from_bytes(np.packbits(diff).tobytes(), "big"))
         return duration, hashes
     finally:
         cap.release()
 
 
-def hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
+if hasattr(int, "bit_count"):  # Python 3.10+
+    def hamming(a: int, b: int) -> int:
+        return (a ^ b).bit_count()
+else:
+    def hamming(a: int, b: int) -> int:
+        return bin(a ^ b).count("1")
 
 
 def signature_distance(sig_a: list, sig_b: list) -> float:
@@ -252,6 +297,8 @@ class Scanner:
         self.cancel = cancel
         self.cache = HashCache()
         self.workers = max(2, (os.cpu_count() or 4))
+        # ヘッダ読みや小容量読みだけの I/O バウンド処理向け（CPU をほぼ使わない）
+        self.io_workers = min(32, self.workers * 4)
 
     def _check_cancel(self):
         if self.cancel.is_set():
@@ -273,24 +320,33 @@ class Scanner:
 
     # --- フェーズ1: ファイル走査
     def _collect_files(self):
+        # os.scandir の entry.stat() はディレクトリ列挙時の情報を使うため
+        # ファイルごとの os.stat() より大幅に速い（特に Windows）
         videos = []
-        count = 0
-        for dirpath, _dirnames, filenames in os.walk(self.root_dir):
+        stack = [self.root_dir]
+        while stack:
             self._check_cancel()
-            for name in filenames:
-                if Path(name).suffix.lower() not in VIDEO_EXTS:
-                    continue
-                full = os.path.join(dirpath, name)
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    continue
-                if st.st_size == 0:
-                    continue
-                videos.append(VideoInfo(path=full, size=st.st_size, mtime=st.st_mtime))
-                count += 1
-                if count % 100 == 0:
-                    self.progress_cb("ファイル走査中", count, 0)
+            try:
+                entries = os.scandir(stack.pop())
+            except OSError:
+                continue
+            with entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if os.path.splitext(entry.name)[1].lower() not in VIDEO_EXTS:
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if st.st_size == 0:
+                        continue
+                    videos.append(VideoInfo(path=entry.path, size=st.st_size,
+                                            mtime=st.st_mtime))
+                    if len(videos) % 100 == 0:
+                        self.progress_cb("ファイル走査中", len(videos), 0)
         self.progress_cb("ファイル走査完了", len(videos), len(videos))
         return videos
 
@@ -303,7 +359,8 @@ class Scanner:
 
         # 部分ハッシュ
         targets = [v for g in size_dups for v in g]
-        self._parallel(targets, self._calc_partial, "完全一致チェック（高速判定）")
+        self._parallel(targets, self._calc_partial, "完全一致チェック（高速判定）",
+                       workers=self.io_workers)
 
         by_partial = {}
         for g in size_dups:
@@ -364,7 +421,8 @@ class Scanner:
     def _find_similar(self, videos):
         # まず軽い「再生時間の取得」だけを全件に行い、再生時間が近い相手が
         # 存在する動画だけを重いフレーム解析の対象にする（大量件数対策）。
-        self._parallel(videos, self._calc_duration, "類似チェック（再生時間取得）")
+        self._parallel(videos, self._calc_duration, "類似チェック（再生時間取得）",
+                       workers=self.io_workers)
 
         with_dur = [v for v in videos if v.duration > 0]
         with_dur.sort(key=lambda v: v.duration)
@@ -432,28 +490,25 @@ class Scanner:
 
     def _calc_signature(self, v: VideoInfo):
         cached = self.cache.get(v)
-        if "sig" in cached:
+        # 計算方式が変わった旧バージョンの sig は使わず再計算する
+        if "sig" in cached and cached.get("sigv") == SIG_VERSION:
             v.signature = cached["sig"]
             return
         try:
             duration, sig = compute_signature(v.path)
         except Exception:
             duration, sig = None, None
-        if sig is None:
-            v.signature = []
-            self.cache.update(v, sig=[])
-        else:
-            v.signature = sig
-            self.cache.update(v, sig=sig)
+        v.signature = sig if sig is not None else []
+        self.cache.update(v, sig=v.signature, sigv=SIG_VERSION)
 
     # --- 並列実行ヘルパ
-    def _parallel(self, items, fn, phase):
+    def _parallel(self, items, fn, phase, workers=None):
         if not items:
             return
         total = len(items)
         done = 0
         self.progress_cb(phase, 0, total)
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+        with ThreadPoolExecutor(max_workers=workers or self.workers) as pool:
             futures = [pool.submit(fn, v) for v in items]
             try:
                 for fut in as_completed(futures):
@@ -729,15 +784,22 @@ class App(tk.Tk):
                 icon="warning", default="no"):
             return
         ok, failed = 0, []
+        deleted_dirs = set()
         for item, info in targets:
             path = info["video"].path
             try:
                 os.remove(path)
                 ok += 1
+                deleted_dirs.add(os.path.dirname(path))
                 self.tree.delete(item)
                 del self.item_info[item]
             except OSError as e:
                 failed.append(f"{path}: {e.strerror}")
+        # 空になったフォルダを削除（スキャン対象ルートは残す）
+        removed_dirs = []
+        root = self.folder.get().strip()
+        if root and os.path.isdir(root):
+            removed_dirs = remove_empty_dirs(deleted_dirs, root)
         # 削除対象が無くなったグループ（残す1件のみ）はツリーから除去
         for parent in self.tree.get_children(""):
             children = self.tree.get_children(parent)
@@ -746,12 +808,13 @@ class App(tk.Tk):
                     self.item_info.pop(c, None)
                 self.tree.delete(parent)
         self._update_summary()
+        dir_note = f"\n空になったフォルダ {len(removed_dirs)} 件を削除しました。" if removed_dirs else ""
         if failed:
             messagebox.showwarning(
                 "削除完了（一部失敗）",
-                f"削除成功: {ok} 件 / 失敗: {len(failed)} 件\n\n" + "\n".join(failed[:10]))
+                f"削除成功: {ok} 件 / 失敗: {len(failed)} 件{dir_note}\n\n" + "\n".join(failed[:10]))
         else:
-            messagebox.showinfo("削除完了", f"{ok} ファイルを削除しました。")
+            messagebox.showinfo("削除完了", f"{ok} ファイルを削除しました。{dir_note}")
         if not self.tree.get_children(""):
             self.delete_btn.config(state="disabled")
             self.status.set("すべての重複を処理しました")
